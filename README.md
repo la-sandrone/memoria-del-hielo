@@ -239,6 +239,23 @@ Python 包（细节见`pyproject.toml`；装核心那组就够跑 CLI／检索�
 
 应用：要么CLI，要么MCP stdio方式挂`python3 -m src.mcp_server`就行。
 
+### 开发工具：pyright 语义导航（可选，2026-11-08）
+
+仓根有 `pyrightconfig.json`，钉住类型检查 / LSP 的边界与**运行时真实解释器**：
+
+- `include`：`src/`、`scripts/`、`tools/`、`tests/` + 三个根脚本（`mineru_batch.py`、`server_bge.py`、`server_paddle.py`）
+- `exclude`：`_scratch/`、`cache/`、`docs/`、`images/`、`logs/`
+- `venvPath` + `venv`：`/home/<user>` + `ai-services` —— 与启动器 `mcp服务.toml` 的
+  `vpy = ${va}/bin/python3`（`va = ~/ai-services`）同一解释器；MCP 服务就跑在它上面。
+
+**纯开发期工具，不影响运行**。实测 168 个文件 / 0 error / 8 warning / 17 s。那 8 条都不是 bug：
+
+- 6 条 missing import（`natsort` `h2` `paddle` `paddleocr` `ebooklib`）：确实不在 ai-services 里，
+  但都是**函数内惰性导入**（`server_paddle.py` 另有一套环境），不影响主体。
+- 2 条 `Callable` 未定义（`src/core/embedding.py:160-161`）：该文件第 15 行有
+  `from __future__ import annotations`，注解不求值 ⇒ 运行时无碍；仅 `typing.get_type_hints()` 会炸。
+  要修就是 `from typing import Any, Callable` 一行的事（本次未动代码）。
+
 ## 许可
 
 - **代码：AGPL-3.0-or-later**（与依赖的 PyMuPDF / EbookLib 同为 AGPL 保持一致）

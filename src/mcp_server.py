@@ -15,7 +15,7 @@ import json
 import logging
 from collections import Counter
 
-from fastmcp import FastMCP
+from src.core.strict_server import StrictServer, stdio_server
 
 from .core.config import load_config
 from .core.search import find_books as find_books_impl
@@ -23,16 +23,19 @@ from .core.search import search_documents
 from .core.db import get_db
 from .core.tags import TAG_ALL, normalize_query_tags
 from .core.text_errata import errata_payload, render_errata_note
+from .core.split_volume import parse_volume, volume_note
 
 logger = logging.getLogger(__name__)
 
 # 初始化配置（启动时加载）
 load_config()
 
-mcp = FastMCP("mcp-memoria.del.hielo")
+mcp = StrictServer("mcp-memoria.del.hielo")
 
 # 本场对话默认查找 tag（stdio 进程生命周期 = 客户端会话；None = 未设置，回退配置文件）
 _session_tags: str | None = None
+
+# 参数校验与用法卡由 src/core/strict_server.py 统一负责（2026-12-01）。
 
 # ── 检索工具 ──────────────────────────────────────────────
 
@@ -43,11 +46,14 @@ def search_docs(
     category: str | None = None,
     bucket: str | None = None,
     tags: str | None = None,
+    book_guid: str | None = None,
     limit: int = 10,
     fulltext_only: bool = False,
     vector_only: bool = False,
 ) -> str:
-    """搜索知识库内容（chunk 级双路：全文 + 向量）。典型耗时 **2–7 秒**（实测：全文路 NL 约 3 秒 + 向量路精确扫描约 1.7 秒；2026-11-07 从 BOOLEAN 换 NL 后变慢，但换来的是真能命中）。
+    """search_docs(query, tags:str 逗号分割, limit:int?) → 知识库 chunk 级双路检索（全文+向量），典型 2–7 秒
+
+搜索知识库内容（chunk 级双路：全文 + 向量）。典型耗时 **2–7 秒**（实测：全文路 NL 约 3 秒 + 向量路精确扫描约 1.7 秒；2026-11-07 从 BOOLEAN 换 NL 后变慢，但换来的是真能命中）。
 
     ⚠️ 文本可信度：本库正文来自 PDF 的 md 产出，**文本层不保证等于原文**（字体映射
     可以撒谎：生僻文种可能被读成看着正常的 ASCII；实测某本书 27% 的页面上有这种片段）。
@@ -95,6 +101,9 @@ def search_docs(
         category: 限定类别（book/chat/onenote，不指定则搜全部）。
         bucket: 限定桶（可用 list_buckets 查看）。
         tags: 限定 tag（可用 list_tags 查看）；OMNIA = 搜全部数据（与不传/空串同义）。
+        book_guid: **限定在某一本书里搜**（书内检索）。给了它就不搜 chat/onenote，
+                   结果全部属于该 guid；与 read_book_chunk 串联即「单书深挖」：
+                   粗搜拿 guid → 书内搜拿 chunk_seq → 读原文。
         limit: 返回条数（默认 10）。
         fulltext_only: 仅全文搜索（unigram+bigram 索引 + NATURAL LANGUAGE MODE；
                        无命中时会自动补向量路并标注 fallback——细节型查询建议直接用默认双路）。
@@ -105,7 +114,7 @@ def search_docs(
         tags = _session_tags
     out = search_documents(
         query, category, bucket, tags, limit, fulltext_only, vector_only,
-        with_meta=True,
+        with_meta=True, book_guid=book_guid,
     )
     return json.dumps(out, ensure_ascii=False, indent=2)
 
@@ -117,7 +126,9 @@ def find_books(
     tags: str | None = None,
     limit: int = 10,
 ) -> str:
-    """书级语义检索（"找书"）：返回主题上最贴近查询的书（按书目卡片 = 书名 + 目录 的向量距离排序）。
+    """find_books(query, tags:str?, bucket:str?, limit:int?) → 书级语义检索：找「有哪些书」，不找具体段落
+
+书级语义检索（"找书"）：返回主题上最贴近查询的书（按书目卡片 = 书名 + 目录 的向量距离排序）。
 
     ⚠️ **这是 HNSW 近似检索**（ANN）：排序可信但**不保证召回完整**，
     且它**只排序、不判断库内是否存在该题材**——阈值判定会大量误伤（见下）。
@@ -191,7 +202,9 @@ def read_book_chunk(
     chunk_seq: int,
     context: int = 1,
 ) -> str:
-    """读取书中一个 chunk 的全文（S2B 钻取：小粒度搜、大粒度读）。
+    """read_book_chunk(book_guid, chunk_seq, context?) → 读某个 chunk 的全文（S2B：小粒度搜、大粒度读）
+
+读取书中一个 chunk 的全文（S2B 钻取：小粒度搜、大粒度读）。
 
     ⚠️ 文本可信度：本库正文来自 PDF 的 md 产出，**文本层不保证等于原文**（字体映射
     可以撒谎：生僻文种可能被读成看着正常的 ASCII；实测某本书 27% 的页面上有这种片段）。
@@ -204,6 +217,9 @@ def read_book_chunk(
         信号键的释义**（键的自文档化随 payload 一起给，不在本 docstring 里穷举
         —— 误差种类是开放的，写死在这里必然与判据漂移）。
         空 `{}` 表示「未计算」，与「算了是 0」是两件事。
+      · `split_volume`   —— 若本书是**拆卷件**（文件名 `<stem>_卷NN_pAAAA-BBBB`），
+        这里给出卷号、原书页区间与一句提醒：**卷内页号不是全书页号**，
+        引用页码要换算，跨卷内容需另找相邻卷（各卷是独立入库的书）。
 
     search_docs 命中 book 结果后按需展开：返回该 chunk 及前后各
     context 个邻近 chunk 的全文，带章节路径。
@@ -256,6 +272,11 @@ def read_book_chunk(
     note = _text_trust_note(provenance)
     if note:
         payload["text_trust"] = note
+    # 拆卷件：文件名里带 _卷NN_pAAAA-BBBB，是**必须交还给模型的元数据**
+    # （卷内页号 != 全书页号；跨卷要另检索）。识别与措辞都在 core.split_volume。
+    vol = parse_volume(payload.get("book_path"))
+    if vol:
+        payload["split_volume"] = {**vol, "note": volume_note(vol)}
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -264,7 +285,9 @@ def read_book_chunk(
 
 @mcp.tool
 def set_default_tags(tags: str = "") -> str:
-    """设置本场对话默认查找的 tag（逗号分割）。
+    """set_default_tags(tags) → 设置本场对话默认 tag（逗号分割；空串清除，OMNIA=全部）
+
+设置本场对话默认查找的 tag（逗号分割）。
 
     设置后 search_docs 不传 tags 时按此过滤（会话级，仅对当前连接生效，
     不写入配置文件）。传空串清除，回退配置文件 [search].default_tags。
@@ -296,7 +319,9 @@ def set_default_tags(tags: str = "") -> str:
 
 @mcp.tool
 def list_buckets() -> str:
-    """列出知识库的所有桶及其文档数。
+    """list_buckets() → 列出知识库所有桶及其文档数（不确定检索范围时先调它）
+
+列出知识库的所有桶及其文档数。
 
     桶是类别级容器（图书/游戏剧情/AI对话/OneNote笔记…），
     检索时可用 search_docs 的 bucket 参数圈定范围。
@@ -320,7 +345,9 @@ def list_buckets() -> str:
 
 @mcp.tool
 def list_tags(bucket: str | None = None) -> str:
-    """列出知识库的标签及出现次数（标签云，按次数降序）。
+    """list_tags(bucket:str?) → 列出标签及出现次数（标签云）—— 不知道 tag 全集先调它
+
+列出知识库的标签及出现次数（标签云，按次数降序）。
 
     标签是逗号分割的自由文本（如 "化学,地质学,<corpus-root>"），
     可用 search_docs 的 tags 参数圈定范围。
@@ -356,7 +383,9 @@ def list_books(
     tags: str | None = None,
     limit: int = 50,
 ) -> str:
-    """列出图书清单（书名/guid/章节数/tags），可按桶与标签过滤。
+    """list_books(bucket?, tags?, limit?) → 列出图书清单（书名/guid/章节数/tags）
+
+列出图书清单（书名/guid/章节数/tags），可按桶与标签过滤。
 
     tags 为 LIKE 粗匹配（任一指定标签命中即入选）；OMNIA = 搜全部数据（与不传同义）。
 
@@ -394,5 +423,12 @@ def list_books(
 
 # ── 入口 ──────────────────────────────────────────────────
 
+async def _serve() -> None:
+    async with stdio_server() as (read, write):
+        await mcp.run(read, write, mcp.create_initialization_options())
+
+
 if __name__ == "__main__":
-    mcp.run()
+    import asyncio
+
+    asyncio.run(_serve())

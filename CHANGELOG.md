@@ -4,6 +4,38 @@
 
 ---
 
+## 2026-11-08 — 开发工具：`pyrightconfig.json`（语义导航 + 类型边界）
+
+### 动机
+
+「搜不出来」那类活我们治了七个机制，而**改这些机制本身**靠的是 `grep` 找调用点。
+`src/` + `scripts/` 里有 130+ 个模块，文本命中在跨文件重构时不够用——
+「这个函数还有谁在调」「`get_db` 定义在哪」需要语义命中。加一份 pyright 配置，
+让编辑器 / agent 走 `findReferences` / `goToDefinition`。
+
+### 改了什么
+
+- 新增 `pyrightconfig.json`：`include` = `src/` `scripts/` `tools/` `tests/` + 三个根脚本；
+  `exclude` = `_scratch/` `cache/` `docs/` `images/` `logs/`；`typeCheckingMode: off`
+  ——**只要导航，不接管类型检查**。
+- `venv` 钉 `~/ai-services`：启动器 `mcp服务.toml` 的 `vpy = ${va}/bin/python3`、
+  `va = ${home}/ai-services`，MCP 服务本就跑在这个 venv 上。类型检查与运行时必须同一解释器。
+- `.gitignore` 加 `.pyright/`（防御性）。
+
+### 实测
+
+`pyright --outputjson`：**168 个文件 / 0 error / 8 warning / 17 s**（全仓 185 个 `.py`，
+减掉 `_scratch/` 的 17 个 = 168，边界符合预期）。8 条 warning 均已逐条核对，**不是 bug**：
+6 条是惰性导入的缺失包（`natsort` `h2` `paddle` `paddleocr` `ebooklib`），
+2 条是 `src/core/embedding.py` 的 `Callable` 未导入——该文件有 `from __future__ import annotations`，
+注解不求值，运行时无碍。**未改任何业务代码。**
+
+### 性质
+
+纯开发期工具，不影响运行；随下次更新一并发布。
+
+---
+
 ## 2026-11-07 — 检索：垂直分表 + 分词 v2 + NATURAL LANGUAGE MODE
 
 ### 动机

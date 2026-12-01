@@ -17,11 +17,14 @@ user = "mhi_user"
 [embedding]
 model = "remote:BAAI/bge-m3"
 dimension = 1024
-local_endpoint = "http://127.0.0.1:9005/v1/embeddings"
+# 本地端已于 2026-11-20 下线（Windows 侧换成只做远程转发的网关，9005 停服）。
+# 留空 = 本地端确实不存在：任何 local: 请求或**无前缀**请求都会直接报错，
+# 而不是静默回退到 9005 拿连接被拒，或换成本地权重（向量不同）。
+local_endpoint = ""
 remote_endpoint = "http://127.0.0.1:9006/v1/embeddings"
-rerank_local = "http://127.0.0.1:9005/v1/rerank"
+rerank_local = ""
 rerank_remote = "http://127.0.0.1:9006/v1/rerank"
-# 可在 model 字段中加 "local:" 或 "remote:" 前缀；rerank_model 仅写模型名
+# ★ 必须带 remote: 前缀（无前缀会报错）；rerank_model 仅写模型名
 rerank_model = "remote:BAAI/bge-reranker-v2-m3"
 
 [ocr]
